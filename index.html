@@ -178,6 +178,9 @@ button.chip{min-height:32px;padding:4px 11px}
 .chip.ok-chip{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-line)}
 .chip.warn-chip{color:var(--warn);background:var(--warn-bg);border-color:rgba(217,180,100,.35)}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
+.chips.hscroll{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-left:-16px;margin-right:-16px;padding:0 16px}
+.chips.hscroll::-webkit-scrollbar{display:none}
+input.fz::placeholder{color:var(--mut);opacity:.75}
 
 .badge{display:inline-flex;align-items:center;font-size:12px;font-weight:500;padding:3px 9px;border-radius:8px}
 .up{background:var(--ok-bg);color:var(--ok)}
@@ -221,6 +224,11 @@ button.chip{min-height:32px;padding:4px 11px}
 .tabs button svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .tabs button.on{color:var(--acc-hi)}
 .tabs button.on .ti{background:var(--acc-soft);color:var(--acc-hi)}
+
+/* iOS: the fixed tab bar rides up with the keyboard and can strand mid-screen. Hide it while typing. */
+body.kb .tabs{display:none}
+.tabs{transform:translateZ(0);-webkit-transform:translateZ(0)}
+body.kb #app{padding-bottom:24px}
 
 /* Modals & Bottom Sheets */
 .modal{

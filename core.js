@@ -184,7 +184,8 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
   // ---------- Coaching day eligibility ----------
   /** Which days feed the expenditure model.
    * meta: 'done' (user marked complete) | 'skip' (user excluded) | undefined (auto).
-   * Auto days count only when finished (before today) and ≥ max(400, 50% of plan kcal). */
+   * Auto days count only when finished (before today) and ≥ max(400, 50% of plan kcal).
+   * opts.planKcalFor(dk) gives the target in effect that day (else opts.planKcal). */
   function coachDayStatus(dk, kcal, opts) {
     opts = opts || {};
     const today = opts.today || dateKey();
@@ -193,7 +194,8 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
     if (st === 'skip') return 'skip';
     if (st === 'done') return kcal > 0 ? 'done' : 'empty';
     if (!(kcal > 0)) return 'empty';
-    const minK = opts.planKcal > 0 ? Math.max(400, opts.planKcal * 0.5) : 400;
+    const pk = opts.planKcalFor ? +opts.planKcalFor(dk) || 0 : opts.planKcal; // that day's target when known
+    const minK = pk > 0 ? Math.max(400, pk * 0.5) : 400;
     return kcal >= minK ? 'auto' : 'partial';
   }
   const COUNTS = { done: true, auto: true };
@@ -309,6 +311,14 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
     return round0(clamp(bmr * activityMult(profile.activity), 1200, 5500));
   }
 
+  /** Body fat in effect: newest weigh-in that has one, else the profile's. profile.bfSince is set
+   *  when the user blanks body fat in the goal wizard, which retires older readings. */
+  function latestBodyFat(profile, weights) {
+    const since = (profile && profile.bfSince) || '';
+    const hit = (weights || []).filter(w => w.bf > 0 && w.date >= since).sort((a, b) => b.date.localeCompare(a.date))[0];
+    return hit ? hit.bf : ((profile && profile.bfPct) || '');
+  }
+
   // ---------- Weight Trend (Linear Interpolation + EWMA, MacroFactor-style) ----------
   /** entries: [{ date:'YYYY-MM-DD', weightLb, bf, ... }]
    * Returns chronological daily array [{ date, scale (number|null), interp, trend }] */
@@ -353,7 +363,7 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
   function estimateExpenditure(profile, weights, logsByDate, foodById, opts) {
     const tr = trendWeights(weights);
     const latestW = tr.length ? tr[tr.length - 1].trend : (profile.startWeightLb || 175);
-    const latestBf = (weights || []).slice().sort((a, b) => b.date.localeCompare(a.date)).find(w => w.bf > 0)?.bf || profile.bfPct;
+    const latestBf = latestBodyFat(profile, weights);
     const init = initialTDEE(profile, latestW, latestBf);
 
     // Only finished, complete-looking (or user-confirmed) days feed the model — see coachDayStatus
@@ -467,12 +477,160 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
     };
   }
 
+  /** The goal wizard's plan. The Step 3 preview and "Start plan" both call this, so they can't differ.
+   *  w: wizard state. opts.logWeight: the user typed a weight or body fat, so it counts as today's weigh-in.
+   *  TDEE comes from the typed stats until logged data carries some weight (confidence > 0).
+   *  Returns { plan, profile, weights, exp }; the inputs are not modified. */
+  function wizardPlan(w, weights, logsByDate, foodById, opts) {
+    const o = opts || {}, today = o.today || dateKey();
+    const bf = (w.bfPct > 3 && w.bfPct < 60) ? w.bfPct : '';
+    const profile = { sex: w.sex, age: w.age, heightIn: w.heightIn, startWeightLb: w.startWeightLb, bfPct: bf, activity: w.activity };
+    if (!bf) profile.bfSince = today;
+    else if (w.bfSince) profile.bfSince = w.bfSince;
+    const next = (weights || []).map(x => Object.assign({}, x));
+    if (o.logWeight || !next.length) {
+      const entry = { weightLb: round1(w.startWeightLb), bf };
+      const same = next.filter(x => x.date === today);
+      if (same.length) same.forEach(x => Object.assign(x, entry));
+      else next.push(Object.assign({ date: today, note: next.length ? '' : 'Starting weight' }, entry));
+    }
+    // The wizard's body fat field is authoritative: older readings don't override it here
+    const exp = estimateExpenditure(profile, next.map(x => Object.assign({}, x, { bf: '' })), logsByDate, foodById, o);
+    const tdee = exp.confidence > 0 ? exp.tdee : initialTDEE(profile, w.startWeightLb, bf);
+    const plan = buildPlan(profile, w, tdee, w.startWeightLb, bf);
+    return { plan, profile, weights: next, exp };
+  }
+
+  /** Training/rest-day targets that keep the weekly average equal to the base plan.
+   *  Training days get +shift kcal; the other (7 - n) days give it back evenly. The swing is
+   *  carried by carbs (4 kcal/g); if rest-day carbs would drop under 20 g, fat takes the remainder.
+   *  Protein and fiber don't move. Returns a copy of the plan with kcal/c/f adjusted and dayKind set. */
+  function dayTargets(plan, opts) {
+    if (!plan) return null;
+    const o = opts || {};
+    const n = clamp(Math.round(+o.trainDays || 4), 1, 6), shift = clamp(Math.round(+o.shift || 0), 0, 1000);
+    if (!o.on || !shift || (o.kind !== 'train' && o.kind !== 'rest')) return Object.assign({}, plan, { dayKind: null, dayShift: 0 });
+    const delta = o.kind === 'train' ? shift : -Math.round(shift * n / (7 - n));
+    const out = Object.assign({}, plan, { kcal: round0(plan.kcal + delta), dayKind: o.kind, dayShift: delta });
+    let carb = (+plan.c || 0) + delta / 4;
+    if (carb < 20) { const short = (20 - carb) * 4; carb = 20; out.f = round0(Math.max(25, (+plan.f || 0) - short / 9)); }
+    out.c = round0(carb);
+    return out;
+  }
+
+  // ---------- Target history ----------
+  /** Plan history: [{ from: 'YYYY-MM-DD', plan, cycle: { on, shift } }], sorted by `from`.
+   *  A change takes effect on `dk` and later; earlier days keep the targets they had.
+   *  A second change on the same day replaces the first. Returns a new array. */
+  function recordPlan(hist, dk, plan, cycle) {
+    const out = (hist || []).filter(h => h && h.from < dk);
+    out.push({ from: dk, plan: plan ? JSON.parse(JSON.stringify(plan)) : null, cycle: { on: !!(cycle && cycle.on), shift: +(cycle && cycle.shift) || 0 } });
+    return out;
+  }
+  /** The history entry in effect on dk. Days before the first entry use the first entry. */
+  function planAt(hist, dk) {
+    if (!hist || !hist.length) return null;
+    let e = hist[0];
+    for (const h of hist) { if (h.from <= dk) e = h; else break; }
+    return e;
+  }
+
+  // ---------- Meals ----------
+  const MAX_MEALS = 8;
+  /** The user's meal names (settings.meals), falling back to the defaults. */
+  function mealList(settings) {
+    const m = settings && Array.isArray(settings.meals) ? settings.meals.map(x => String(x || '').trim()).filter(Boolean) : [];
+    return m.length ? Array.from(new Set(m)).slice(0, MAX_MEALS) : MEALS.slice();
+  }
+  /** Which meal a new entry goes to by default at hour `hr`. The four default meals keep their usual
+   *  windows; any other list is spread evenly from 5:00 to 22:00. */
+  function defaultMealFor(meals, hr) {
+    const list = meals && meals.length ? meals : MEALS;
+    if (list.length === 4 && list.every((x, i) => x === MEALS[i])) return hr < 11 ? 'Breakfast' : hr < 16 ? 'Lunch' : hr < 21 ? 'Dinner' : 'Snacks';
+    return list[clamp(Math.floor((hr - 5) / (17 / list.length)), 0, list.length - 1)];
+  }
+  /** Daily targets split across meals. pct: { meal: share } (any scale; normalized). Empty, missing or
+   *  all-zero shares split evenly; in a custom split a meal with no share gets 0. */
+  function mealTargets(plan, meals, pct) {
+    if (!plan || !meals || !meals.length) return [];
+    const raw = meals.map(m => Math.max(0, +((pct || {})[m]) || 0));
+    const tot = raw.reduce((a, b) => a + b, 0);
+    const w = tot > 0 ? raw.map(x => x / tot) : meals.map(() => 1 / meals.length);
+    return meals.map((meal, i) => ({ meal, share: w[i], kcal: round0((+plan.kcal || 0) * w[i]), p: round0((+plan.p || 0) * w[i]), c: round0((+plan.c || 0) * w[i]), f: round0((+plan.f || 0) * w[i]) }));
+  }
+  /** Grams of each food that best hit a meal's P/C/F target, measured in kcal of error
+   *  (non-negative least squares by coordinate descent). foods: per-100 g objects.
+   *  opts.fixed[i]: grams locked by the user (kept as is and subtracted from the target).
+   *  Returns { grams: [...], tot: { kcal, p, c, f } }. Auto grams round to 1 g under 20 g, else to 5 g. */
+  function solveGrams(foods, target, opts) {
+    const fixed = (opts && opts.fixed) || [], cap = (opts && opts.maxG) || 1500;
+    const K = ['p', 'c', 'f'], W = [4, 4, 9];
+    const t = K.map(k => +(target && target[k]) || 0);
+    foods.forEach((f, i) => { if (fixed[i] != null) K.forEach((k, j) => { t[j] -= (+(f && f[k]) || 0) * fixed[i] / 100; }); });
+    const b = t.map((v, j) => Math.max(0, v) * W[j]);
+    const free = foods.map((f, i) => fixed[i] == null ? i : -1).filter(i => i >= 0);
+    const A = K.map((k, j) => free.map(i => W[j] * (+(foods[i] && foods[i][k]) || 0) / 100));
+    const n = free.length, H = [], g = [], x = new Array(n).fill(0);
+    for (let i = 0; i < n; i++) {
+      H.push([]); g.push(A.reduce((s, row, j) => s + row[i] * b[j], 0));
+      for (let k = 0; k < n; k++) H[i].push(A.reduce((s, row) => s + row[i] * row[k], 0) + (i === k ? 1e-6 : 0));
+    }
+    for (let it = 0; it < 3000; it++) {
+      let moved = 0;
+      for (let i = 0; i < n; i++) {
+        let grad = -g[i]; for (let k = 0; k < n; k++) grad += H[i][k] * x[k];
+        const nx = clamp(x[i] - grad / H[i][i], 0, cap); moved = Math.max(moved, Math.abs(nx - x[i])); x[i] = nx;
+      }
+      if (moved < 1e-4) break;
+    }
+    const rnd = (v) => v < 20 ? Math.round(v) : Math.round(v / 5) * 5;
+    const grams = foods.map((f, i) => fixed[i] != null ? +fixed[i] : rnd(x[free.indexOf(i)]));
+    const tot = sumNutrients(foods.map((f, i) => foodNutrients(f, grams[i])));
+    return { grams, tot: { kcal: tot.kcal, p: tot.p, c: tot.c, f: tot.f } };
+  }
+  /** Macro a food mainly supplies: 'p' | 'c' | 'f' | '' (mixed or empty). */
+  function foodRole(f) {
+    const k = +(f && f.kcal) || ((+f.p || 0) * 4 + (+f.c || 0) * 4 + (+f.f || 0) * 9);
+    if (!(k > 0)) return '';
+    if ((+f.p || 0) * 4 >= 0.4 * k) return 'p';
+    if ((+f.f || 0) * 9 >= 0.6 * k) return 'f';
+    if ((+f.c || 0) * 4 >= 0.6 * k) return 'c';
+    return '';
+  }
+  const ROLE_CAT = { p: ['Protein', 'Dairy'], c: ['Carbs'], f: ['Fats'] };
+  const PREFER = { // seed foods that suit a meal when there's no history yet
+    breakfast: { p: ['f_liquideggwhites', 'f_greekyogurt0plain', 'f_wheyproteinisolate'], c: ['f_rolledoatsdry', 'f_banana', 'f_creamofricedry'], f: ['f_peanutbutternatural', 'f_almondbutter'] },
+    snack: { p: ['f_greekyogurt0plain', 'f_wheyproteinisolate', 'f_cottagecheeselowfat2'], c: ['f_banana', 'f_ricecakesplain', 'f_blueberries'], f: ['f_almondsraw', 'f_peanutbutternatural'] },
+  };
+  /** One protein, one carb and one fat source for a meal: what's been logged in that meal most
+   *  (last 60 days), then any meal, favorites, then sensible seeds. A protein in `avoid` (Set of ids) is
+   *  skipped when another exists, so filling several meals varies the protein. Returns { p, c, f } ids or null. */
+  function suggestFoods(foods, logsByDate, meal, opts) {
+    const o = opts || {}, today = o.today || dateKey(), cutoff = addDays(today, -60), avoid = o.avoid || new Set();
+    const inMeal = {}, any = {};
+    for (const dk in (logsByDate || {})) {
+      if (dk < cutoff || dk > today) continue;
+      for (const e of (logsByDate[dk] || [])) { if (e.quick || !e.foodId) continue; any[e.foodId] = (any[e.foodId] || 0) + 1; if (e.meal === meal) inMeal[e.foodId] = (inMeal[e.foodId] || 0) + 1; }
+    }
+    const kind = /break|morning|^am\b/i.test(meal || '') ? 'breakfast' : /snack|shake/i.test(meal || '') ? 'snack' : '';
+    const live = (foods || []).filter(f => f && !f.hidden);
+    const out = {};
+    for (const r of ['p', 'c', 'f']) {
+      const pref = kind ? PREFER[kind][r] : [];
+      const score = (f) => (inMeal[f.id] || 0) * 100 + (any[f.id] || 0) * 10 + (f.fav ? 30 : 0) + (pref.includes(f.id) ? 20 - pref.indexOf(f.id) : 0) + (ROLE_CAT[r].includes(f.cat) ? 5 : 0);
+      const list = live.filter(f => foodRole(f) === r).map((f, i) => ({ f, s: score(f), i })).sort((a, b) => b.s - a.s || a.i - b.i);
+      const pick = (r === 'p' && list.find(x => !avoid.has(x.f.id))) || list[0]; // vary the protein; staple carbs/fats can repeat
+      out[r] = pick ? pick.f.id : null;
+    }
+    return out;
+  }
+
   /** Weekly check-in proposal comparing current plan vs updated adaptive expenditure & timeline */
   function weeklyCheckIn(profile, goal, weights, logsByDate, foodById, currentPlan, opts) {
     const exp = estimateExpenditure(profile, weights, logsByDate, foodById, opts);
     const tr = trendWeights(weights);
     const latestW = tr.length ? tr[tr.length - 1].trend : (profile.startWeightLb || 175);
-    const latestBf = (weights || []).slice().sort((a, b) => b.date.localeCompare(a.date)).find(w => w.bf > 0)?.bf || profile.bfPct;
+    const latestBf = latestBodyFat(profile, weights);
 
     // If user set an explicit targetDate, recompute required ratePctWk from remaining days
     const adjGoal = Object.assign({}, goal);
@@ -660,8 +818,9 @@ Protein Bar (Standard)|Snacks|1 bar (60g)|60|333|33.3|36.7|11.7|13.3|333|200|150
     seedFoods, foodNutrients, sumNutrients, dayTotals, recipeTotals,
     snapFood, entryNutrients, entryName, coachDayStatus, recentFoods,
     barcodeKey, sameBarcode, upcEtoA, barcodeCandidates,
-    navyBodyFat, bodyComp, initialTDEE, trendWeights, estimateExpenditure,
-    buildPlan, weeklyCheckIn, diaryToCSV, biometricsToCSV, parseOFFProduct, parseUSDAFood, parseScanPayload,
+    navyBodyFat, bodyComp, latestBodyFat, wizardPlan, initialTDEE, trendWeights, estimateExpenditure,
+    buildPlan, dayTargets, weeklyCheckIn, recordPlan, planAt,
+    MAX_MEALS, mealList, defaultMealFor, mealTargets, solveGrams, foodRole, suggestFoods, diaryToCSV, biometricsToCSV, parseOFFProduct, parseUSDAFood, parseScanPayload,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Core = api;
 })(typeof window !== 'undefined' ? window : globalThis);
