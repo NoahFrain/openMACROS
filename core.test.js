@@ -152,3 +152,134 @@ test('buildPlan macros reconcile to the calorie target', () => {
     near(p.p * 4 + p.c * 4 + p.f * 9, p.kcal, 25, split);
   }
 });
+
+test('dayTargets: training/rest split keeps the weekly average and moves carbs only', () => {
+  const base = { kcal: 2500, p: 200, c: 250, f: 78 };
+  const o = { on: true, shift: 300, trainDays: 4 };
+  const T = C.dayTargets(base, Object.assign({ kind: 'train' }, o)), R = C.dayTargets(base, Object.assign({ kind: 'rest' }, o));
+  assert.equal(T.kcal, 2800); assert.equal(R.kcal, 2100);
+  near((4 * T.kcal + 3 * R.kcal) / 7, 2500, 1, 'weekly average');
+  assert.equal(T.p, 200); assert.equal(T.c, 325); assert.equal(R.c, 150); assert.equal(R.f, 78);
+  assert.equal(C.dayTargets(base, { on: false, kind: 'train', shift: 300 }).kcal, 2500, 'off = base');
+  assert.equal(C.dayTargets(base, Object.assign({ kind: null }, o)).kcal, 2500, 'unknown day = base');
+  const low = C.dayTargets({ kcal: 1800, p: 180, c: 60, f: 70 }, { on: true, shift: 400, trainDays: 5, kind: 'rest' });
+  assert.equal(low.c, 20); assert.ok(low.f < 70, 'fat covers what carbs cannot');
+});
+
+const wiz = { sex: 'male', age: 26, heightIn: 75, startWeightLb: 199.2, bfPct: '', activity: 'light',
+  mode: 'lose', targetWeightLb: 170, ratePctWk: 1, protTier: 'high', split: 'balanced' };
+
+test('wizardPlan: a saved body-fat reading or old weight cannot shift a no-log plan', () => {
+  const old = [{ id: 'a', date: C.addDays(today, -10), weightLb: 181, bf: 22.4 }];
+  for (const logWeight of [false, true]) {
+    const r = C.wizardPlan(wiz, old, {}, F, { logWeight });
+    assert.equal(r.plan.tdee, 2708);
+    assert.equal(r.plan.kcal, 1712);
+  }
+  assert.equal(old.length, 1, 'inputs untouched');
+});
+
+test('wizardPlan: typed stats become today\'s weigh-in and survive a rerun', () => {
+  const old = [{ id: 'a', date: today, weightLb: 181, bf: 22.4, waist: 34 }];
+  const r = C.wizardPlan(wiz, old, {}, F, { logWeight: true });
+  assert.equal(r.weights.length, 1);
+  assert.deepEqual([r.weights[0].weightLb, r.weights[0].bf, r.weights[0].waist], [199.2, '', 34]);
+  assert.equal(C.wizardPlan(wiz, r.weights, {}, F, {}).plan.kcal, r.plan.kcal);
+  assert.equal(C.wizardPlan(wiz, old, {}, F, {}).weights[0].weightLb, 181, 'untouched fields log nothing');
+});
+
+test('wizardPlan: blank body fat retires older readings; a newer one counts again', () => {
+  const old = [{ date: C.addDays(today, -3), weightLb: 199, bf: 22 }];
+  const r = C.wizardPlan(wiz, old, {}, F, {});
+  assert.equal(C.latestBodyFat(r.profile, r.weights), '');
+  assert.equal(C.latestBodyFat(r.profile, r.weights.concat({ date: today, weightLb: 199, bf: 18 })), 18);
+});
+
+test('wizardPlan: logged data still drives an adaptive TDEE', () => {
+  const { weights, logs } = simulate();
+  const r = C.wizardPlan(Object.assign({}, wiz, { startWeightLb: 186 }), weights, logs, F, { planKcal: 2300 });
+  assert.ok(r.exp.confidence > 0);
+  assert.equal(r.plan.tdee, r.exp.tdee);
+});
+
+// ---------- target history, meals, planner ----------
+test('plan history: changes apply from their day on; earlier days keep old targets', () => {
+  const A = { kcal: 2500, p: 180, c: 280, f: 70 }, B = { kcal: 2200, p: 180, c: 205, f: 70 };
+  let h = C.recordPlan([], '', A, { on: false, shift: 250 });
+  h = C.recordPlan(h, '2026-11-10', B, { on: true, shift: 200 });
+  assert.equal(C.planAt(h, '2026-11-01').plan.kcal, 2500);
+  assert.equal(C.planAt(h, '2026-11-09').plan.kcal, 2500);
+  assert.equal(C.planAt(h, '2026-11-10').plan.kcal, 2200);
+  assert.equal(C.planAt(h, '2026-12-01').cycle.shift, 200);
+  // second change the same day replaces the first; history is a copy, not a reference
+  h = C.recordPlan(h, '2026-11-10', Object.assign({}, B, { kcal: 2100 }), null);
+  assert.equal(h.length, 2);
+  assert.equal(C.planAt(h, '2026-11-10').plan.kcal, 2100);
+  B.kcal = 1; assert.equal(C.planAt(h, '2026-11-10').plan.kcal, 2100);
+  // a day before the first entry uses the first entry
+  const h2 = C.recordPlan([], '2026-11-10', A, null);
+  assert.equal(C.planAt(h2, '2026-01-01').plan.kcal, 2500);
+  assert.equal(C.planAt([], '2026-01-01'), null);
+});
+
+test('coaching threshold uses the target in effect that day', () => {
+  const opts = { today, planKcalFor: (dk) => dk < '2026-06-01' ? 3000 : 1600 };
+  assert.equal(C.coachDayStatus('2026-05-10', 1200, opts), 'partial'); // < 50% of 3000
+  assert.equal(C.coachDayStatus('2026-06-10', 1200, opts), 'auto');    // ≥ 50% of 1600
+});
+
+test('meal list and default meal by hour', () => {
+  assert.deepEqual(C.mealList({}), C.MEALS);
+  assert.deepEqual(C.mealList({ meals: [' Meal 1 ', '', 'Meal 2', 'Meal 2'] }), ['Meal 1', 'Meal 2']);
+  assert.equal(C.mealList({ meals: Array.from({ length: 12 }, (_, i) => 'M' + i) }).length, C.MAX_MEALS);
+  assert.equal(C.defaultMealFor(C.MEALS, 8), 'Breakfast');
+  assert.equal(C.defaultMealFor(C.MEALS, 22), 'Snacks');
+  const five = ['M1', 'M2', 'M3', 'M4', 'M5'];
+  assert.equal(C.defaultMealFor(five, 3), 'M1');
+  assert.equal(C.defaultMealFor(five, 12), 'M3');
+  assert.equal(C.defaultMealFor(five, 23), 'M5');
+});
+
+test('meal targets: even by default, custom shares normalized', () => {
+  const plan = { kcal: 2400, p: 200, c: 240, f: 70 };
+  const ev = C.mealTargets(plan, ['A', 'B', 'C', 'D'], {});
+  assert.deepEqual(ev.map(x => x.kcal), [600, 600, 600, 600]);
+  const cu = C.mealTargets(plan, ['A', 'B', 'C'], { A: 50, B: 25, C: 25 });
+  assert.equal(cu[0].kcal, 1200); assert.equal(cu[1].p, 50);
+  const z = C.mealTargets(plan, ['A', 'B'], { A: 100 }); // B has no share in a custom split
+  assert.equal(z[1].kcal, 0); assert.equal(z[0].kcal, 2400);
+});
+
+test('portion solver hits a meal target with protein + carb + fat sources', () => {
+  const chicken = F['f_chickenbreastcooked'], oil = F['f_oliveoilextravirgin'];
+  const tgt = { p: 50, c: 80, f: 15 };
+  const r = C.solveGrams([chicken, rice, oil], tgt);
+  near(r.tot.p, 50, 2.5, 'protein'); near(r.tot.c, 80, 2.5, 'carbs'); near(r.tot.f, 15, 1.5, 'fat');
+  assert.ok(r.grams.every(g => g >= 0));
+  assert.equal(r.grams[1] % 5, 0); // ≥ 20 g rounds to 5 g
+  // a locked amount is kept and the rest re-solved around it
+  const l = C.solveGrams([chicken, rice, oil], tgt, { fixed: [100, null, null] });
+  assert.equal(l.grams[0], 100);
+  near(l.tot.c, 80, 2.5, 'carbs with lock');
+  // never negative, even when one food overshoots a macro on its own
+  const o = C.solveGrams([F['f_peanutbutternatural'], rice], { p: 10, c: 60, f: 2 });
+  assert.ok(o.grams.every(g => g >= 0));
+});
+
+test('food roles and meal suggestions', () => {
+  assert.equal(C.foodRole(F['f_chickenbreastcooked']), 'p');
+  assert.equal(C.foodRole(rice), 'c');
+  assert.equal(C.foodRole(F['f_oliveoilextravirgin']), 'f');
+  const s = C.suggestFoods(foods, {}, 'Dinner', { today });
+  assert.ok(s.p && s.c && s.f);
+  assert.equal(C.foodRole(F[s.p]), 'p'); assert.equal(C.foodRole(F[s.c]), 'c'); assert.equal(C.foodRole(F[s.f]), 'f');
+  // history in that meal wins
+  const logs = { [today]: [{ meal: 'Dinner', foodId: 'f_salmonatlanticcooked', grams: 150 }, { meal: 'Dinner', foodId: 'f_salmonatlanticcooked', grams: 150 }] };
+  assert.equal(C.foodRole(F['f_salmonatlanticcooked']), 'p');
+  assert.equal(C.suggestFoods(foods, logs, 'Dinner', { today }).p, 'f_salmonatlanticcooked');
+  // breakfast leans breakfast-y without history; avoid gives variety
+  assert.equal(C.suggestFoods(foods, {}, 'Breakfast', { today }).c, 'f_rolledoatsdry');
+  const first = C.suggestFoods(foods, {}, 'Lunch', { today });
+  const second = C.suggestFoods(foods, {}, 'Lunch', { today, avoid: new Set([first.p]) });
+  assert.notEqual(first.p, second.p);
+});

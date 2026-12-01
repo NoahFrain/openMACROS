@@ -25,9 +25,15 @@ icon-180/192/512.png          home screen icons
 
 ```js
 {
-  settings: { unit, waterUnit, showRemaining, waterGoalOz, usdaKey },   // usdaKey never exported
-  profile:  { sex, age, heightIn, startWeightLb, bfPct, activity },
-  goal, plan, lastCheckIn,
+  settings: { unit, waterUnit, showRemaining, waterGoalOz, usdaKey,     // usdaKey never exported
+              cycle, cycleShift, trainDays: [0-6 weekdays],             // training / rest-day split
+              meals: [names], split: { mode: 'even' | 'custom', pct: { meal: % } } },
+  profile:  { sex, age, heightIn, startWeightLb, bfPct, bfSince?, activity },
+  goal, plan, lastCheckIn,                                               // goal.mode: lose | maintain | gain | manual
+  planHist: [ { from: 'YYYY-MM-DD', plan, cycle: { on, shift } } ],     // every target change
+  dayTgt:   { 'YYYY-MM-DD': { kcal, p, c, f, fiber, dayKind, dayShift } },  // targets frozen once a logged day ends
+  dayType:  { 'YYYY-MM-DD': 'T' | 'R' },             // manual training / rest marks
+  mealPlan: { meal: [ { foodId, grams, lock } ] },   // the Planner's template
   foods:    [ { id, name, cat, srvLabel, srvG, kcal, p, c, f, fiber, na, k, ca, fe, vitd, barcode?, source?, fav?, hidden? } ],  // per 100 g
   recipes:  [ { id, name, servings, items: [ { foodId, grams } ] } ],
   logs:     { 'YYYY-MM-DD': [ { id, meal, foodId, grams, snap } | { id, meal, quick: true, name, kcal, p, c, f, fiber } ] },
@@ -40,13 +46,14 @@ icon-180/192/512.png          home screen icons
 
 - `snap` is a frozen per-100 g copy of the food at log time. Editing or deleting a food never rewrites history.
 - Deleting a food sets `hidden: true` so past entries and saved meals still resolve.
+- **Locked targets:** every target change goes through `setPlan()`, which first freezes each finished, logged day into `dayTgt`, then records the new plan in `planHist` from today on. Past days, the Body intake chart and the coaching threshold all use that day's own target.
 - `migrate()` upgrades older state and restored backups (v1 → v2 snapshots entries and converts metric tape measurements to inches).
 
 ### Coaching day eligibility
 
 Only finished days feed the adaptive expenditure model. A day counts when it is before today and either marked **complete** or logged at ≥ max(400 kcal, 50% of target). **Exclude** removes a day regardless. The status card at the bottom of the Log tab shows and overrides this per day.
 
-Four tabs: **Log**, **Plan**, **Body**, **Data**.
+Five tabs: **Log**, **Planner**, **Plan**, **Body**, **Data**.
 
 ---
 
@@ -62,6 +69,11 @@ Four tabs: **Log**, **Plan**, **Body**, **Data**.
 - **Goal & Plan Builder**: Fat Loss, Dynamic Maintenance, or Muscle Gain; body stats & optional body fat %, target weight, weekly pace or target date, protein tier, and carb/fat split.
 - **Adaptive Expenditure & Weekly Check-In**: Linear-interpolated EWMA weight trend + rolling intake adaptive TDEE estimation with non-punitive weekly target updates.
 - **Food, Recipes & Micros**: 60+ offline starter foods, custom foods, multi-ingredient Saved Meals/Recipes, Quick Add, water tracking, and Fiber/Sodium/Potassium/Calcium/Iron/Vitamin D bars.
+- **Meal Planner**: splits the day's targets across your meals (even or custom %), auto-fills a protein, carb and fat source per meal, and sizes portions by non-negative least squares on kcal-weighted macro error. Type an amount to lock it; the rest of the meal re-solves around it. Log a planned meal in one tap.
+- **Manual Targets**: enter calories and macros yourself (e.g. from a coach). Weekly check-ins are off in manual mode.
+- **Training / Rest-Day Split**: extra kcal (carbs) on training days, paid back on rest days so the weekly average holds. Training days follow a weekly schedule set on the Plan tab; any single day can be overridden from the Log.
+- **Custom Meals**: rename, reorder, add or remove meals (up to 8) in **Data → Nutrition → Meals**. Renames rewrite history; removed meals keep their past entries.
+- **Copy Meals**: copy any meal or whole day from any logged day, into the same meals or a single meal.
 - **Body Composition & Exports**: Scale vs. Trend Weight chart, Adaptive Expenditure chart, 14-day intake bar chart, US Navy BF% estimator, Diary & Biometrics CSV exports, and JSON backup/restore.
 
 ---
@@ -73,6 +85,15 @@ node --test
 ```
 
 ## Changelog
+
+### v2.3 — 2026-12-01
+Nutrition changes ported back from openCOACH.
+- **Meal Planner** tab, **manual targets** (wizard option + Plan tab), **training / rest-day targets** with a weekly training-day picker, **locked target history** (past days keep the targets they had), **configurable meals**, **copy meals from any day**.
+- Goal wizard: preview and *Start plan* use the same calculation (`wizardPlan`); TDEE uses logged data once it carries weight; typing a weight or body fat counts as today's weigh-in; blanking body fat retires older readings. Sex is asked only on first setup, then edited in Data → Nutrition.
+- Open Food Facts / USDA: timeouts, one retry, readable errors (offline, rate limit, blocked, bad key); falls back to USDA results when OFF is down and a key is set. Barcode lookups report network failures instead of "not found".
+- Scanner: **Photo of barcode** decode path, clearer camera-permission messages (incl. iPhone settings path), back-camera fallback when `facingMode` is refused.
+- iOS: tab bar hides while the keyboard is up. Planner amounts clear on focus.
+- Restore accepts an openCOACH backup (uses its nutrition data).
 
 ### v2.2 — 2026-11-22
 - **First-run tutorial:** 5-step swipeable walkthrough (welcome loop → logging → coaching days → weigh-ins/check-ins → backups), opening on top of the relevant tab. On iPhone Safari it leads with an *Install it first* step, since Safari and the home-screen app keep separate data. Finishing without a goal goes straight into goal setup.
